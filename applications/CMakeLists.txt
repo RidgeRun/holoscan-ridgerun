@@ -53,3 +53,13 @@ add_holohub_application(v4l2_display_x11
 add_holohub_application(ridgerun_pipeline
     DEPENDS OPERATORS fakesink_op
 )
+
+add_holohub_application(holoscan_pva_isp
+    DEPENDS OPERATORS
+        drm_display
+        file_sink
+        pva_isp
+        raw_bayer_aligner
+        raw_file_source
+        v4l2_userptr_source
+)

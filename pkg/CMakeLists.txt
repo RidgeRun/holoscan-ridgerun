@@ -15,21 +15,27 @@ add_holohub_package(
         drm_bgra_display
         drm_display
         fakesink_op
+        file_sink
         flow_trace
         frame_skipper
         interprocess_src
         perf_op
+        pva_isp
+        raw_bayer_aligner
         raw_bayer_to_bgra
         raw_bayer_to_yolo_tensor
+        raw_file_source
         tensorrt_inference
         test_pattern
         v4l2_source
         v4l2_userptr_source
+        video_convert
         x11_display
         yuyv_to_bgra
     APPLICATIONS
         argus_camera_drm
         argus_camera_x11
+        holoscan_pva_isp
         interprocess
         ridgerun_pipeline
         v4l2_display

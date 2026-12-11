@@ -1,6 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 RidgeRun, LLC. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+/**
+ * @file v4l2_userptr_source.cpp
+ * @brief Implementation of the generic CUDA-mapped V4L2 USERPTR source.
+ *
+ *   V4L2 USERPTR capture -> CUDA-visible format-specific tensor
+ *
+ * Capture buffers are page-locked host allocations shared with V4L2 and CUDA.
+ * The operator does not perform an explicit host-to-device copy before the
+ * downstream CUDA stage.
+ */
+
 #include "v4l2_userptr_source/v4l2_userptr_source.hpp"
 
 #include <cuda_runtime_api.h>
@@ -29,8 +40,8 @@
 #include <string_view>
 #include <utility>
 
-#include "frame_limit/frame_limit.hpp"
 #include "flow_trace/flow_trace.hpp"
+#include "frame_limit/frame_limit.hpp"
 #include "operator_utils/tensor_utils.hpp"
 
 namespace holoscan::ops {
@@ -39,11 +50,76 @@ namespace {
 constexpr std::uint32_t kRequestedBufferCount = 4U;
 constexpr std::uint32_t kMaximumReasonableBufferCount = 64U;
 constexpr std::int64_t kNanosecondsPerSecond = 1'000'000'000LL;
-constexpr std::int64_t kNanosecondsPerMicrosecond = 1'1000LL;
+constexpr std::int64_t kNanosecondsPerMicrosecond = 1'000LL;
 constexpr std::uint32_t kTegraCameraControlBase = V4L2_CTRL_CLASS_CAMERA | 0x2000U;
+constexpr std::uint32_t kTegraSensorModeControl = kTegraCameraControlBase + 8U;
 constexpr std::uint32_t kTegraFrameRateControl = kTegraCameraControlBase + 11U;
 constexpr std::uint32_t kTegraBypassModeControl = kTegraCameraControlBase + 100U;
 constexpr std::uint32_t kTegraOverrideEnableControl = kTegraCameraControlBase + 101U;
+
+struct FormatInfo {
+  std::uint32_t fourcc{};
+  const char* name{};
+  std::size_t row_bytes{};
+  std::size_t frame_bytes{};
+  DLDataType dtype{};
+};
+
+[[nodiscard]] FormatInfo format_info(const V4L2PixelFormat format,
+                                     const int width,
+                                     const int height) {
+  const auto unsigned_width = static_cast<std::size_t>(width);
+  const auto unsigned_height = static_cast<std::size_t>(height);
+  if (width <= 0 || height <= 0 || (width & 1) != 0 ||
+      unsigned_width > std::numeric_limits<std::size_t>::max() / 2U ||
+      unsigned_height > std::numeric_limits<std::size_t>::max() / (unsigned_width * 2U)) {
+    throw std::invalid_argument("V4L2 frame byte count overflows size_t");
+  }
+  const std::size_t packed_row_bytes = unsigned_width * 2U;
+  switch (format) {
+    case V4L2PixelFormat::kSrgGb10:
+      return {V4L2_PIX_FMT_SRGGB10, "SRGGB10", packed_row_bytes,
+              packed_row_bytes * unsigned_height, kUInt16Dtype};
+    case V4L2PixelFormat::kSbgGr10:
+      return {V4L2_PIX_FMT_SBGGR10, "SBGGR10", packed_row_bytes,
+              packed_row_bytes * unsigned_height, kUInt16Dtype};
+    case V4L2PixelFormat::kSgbrg10:
+      return {V4L2_PIX_FMT_SGBRG10, "SGBRG10", packed_row_bytes,
+              packed_row_bytes * unsigned_height, kUInt16Dtype};
+    case V4L2PixelFormat::kSgrBg10:
+      return {V4L2_PIX_FMT_SGRBG10, "SGRBG10", packed_row_bytes,
+              packed_row_bytes * unsigned_height, kUInt16Dtype};
+    case V4L2PixelFormat::kYuyv:
+      return {V4L2_PIX_FMT_YUYV, "YUYV", packed_row_bytes,
+              packed_row_bytes * unsigned_height, kUInt8Dtype};
+    case V4L2PixelFormat::kUyvy:
+      return {V4L2_PIX_FMT_UYVY, "UYVY", packed_row_bytes,
+              packed_row_bytes * unsigned_height, kUInt8Dtype};
+    case V4L2PixelFormat::kNv12: {
+      if ((height & 1) != 0) {
+        throw std::invalid_argument("V4L2 NV12 height must be even");
+      }
+      const std::size_t nv12_rows = unsigned_height + unsigned_height / 2U;
+      if (nv12_rows > std::numeric_limits<std::size_t>::max() / unsigned_width) {
+        throw std::overflow_error("V4L2 NV12 frame byte count overflows size_t");
+      }
+      return {V4L2_PIX_FMT_NV12, "NV12", unsigned_width, nv12_rows * unsigned_width, kUInt8Dtype};
+    }
+  }
+  throw std::invalid_argument("unsupported V4L2 pixel format");
+}
+
+[[nodiscard]] holoscan::TensorShape tensor_shape(const V4L2PixelFormat format,
+                                                  const int width,
+                                                  const int height) {
+  if (format == V4L2PixelFormat::kNv12) {
+    return {static_cast<std::int64_t>(height + height / 2), static_cast<std::int64_t>(width)};
+  }
+  if (format == V4L2PixelFormat::kYuyv || format == V4L2PixelFormat::kUyvy) {
+    return {static_cast<std::int64_t>(height), static_cast<std::int64_t>(width), 2};
+  }
+  return {static_cast<std::int64_t>(height), static_cast<std::int64_t>(width), 1};
+}
 
 [[nodiscard]] int retry_ioctl(int fd, unsigned long request, void* argument) noexcept {  // NOLINT
   int result = -1;
@@ -198,16 +274,13 @@ struct V4L2UserPtrSourceOp::UserPtrTensorMemoryReference final
   bool has_deallocation_stream_{false};
 };
 
-V4L2UserPtrSourceOp::V4L2UserPtrSourceOp(
-    std::string device,
-    int width,
-    int height,
-    int fps,
-    int cuda_device,
-    std::int64_t sensor_gain,
-    std::int64_t exposure_us,
-    holoscan::ops::FrameLimit frame_limit,
-    holoscan::ops::FrameStartGate start_gate)
+V4L2UserPtrSourceOp::V4L2UserPtrSourceOp(std::string device, int width, int height, int fps,
+                                         int cuda_device, std::int64_t sensor_gain,
+                                         std::int64_t exposure_us,
+                                         holoscan::ops::FrameLimit frame_limit,
+                                         holoscan::ops::FrameStartGate start_gate,
+                                         int sensor_mode,
+                                         V4L2PixelFormat pixel_format)
     : device_(std::move(device)),
       width_(width),
       height_(height),
@@ -215,13 +288,15 @@ V4L2UserPtrSourceOp::V4L2UserPtrSourceOp(
       cuda_device_(cuda_device),
       sensor_gain_(sensor_gain),
       exposure_us_(exposure_us),
+      sensor_mode_(sensor_mode),
+      pixel_format_(pixel_format),
       frame_limit_(std::move(frame_limit)),
       start_gate_(std::move(start_gate)) {
   if (device_.empty()) {
     throw std::invalid_argument("V4L2 device path must not be empty");
   }
   if (width_ <= 0 || height_ <= 0 || fps_ <= 0 || cuda_device_ < 0 || sensor_gain_ <= 0 ||
-      exposure_us_ <= 0) {
+      exposure_us_ <= 0 || sensor_mode_ < -1) {
     throw std::invalid_argument(
         "V4L2 width, height, fps, sensor gain, and exposure must be positive; "
         "CUDA device must be nonnegative");
@@ -229,34 +304,25 @@ V4L2UserPtrSourceOp::V4L2UserPtrSourceOp(
   if (fps_ > kNanosecondsPerSecond) {
     throw std::invalid_argument("V4L2 fps exceeds the nanosecond clock resolution");
   }
-  if ((width_ & 1) != 0) {
-    throw std::invalid_argument("RG10 capture width must be even");
-  }
-
-  const auto unsigned_width = static_cast<std::size_t>(width_);
-  const auto unsigned_height = static_cast<std::size_t>(height_);
-  if (unsigned_width > std::numeric_limits<std::size_t>::max() / 2U) {
-    throw std::invalid_argument("V4L2 frame row byte count overflows size_t");
-  }
-  row_bytes_ = unsigned_width * 2U;
-  if (unsigned_height > std::numeric_limits<std::size_t>::max() / row_bytes_) {
-    throw std::invalid_argument("V4L2 frame byte count overflows size_t");
-  }
-  frame_bytes_ = row_bytes_ * unsigned_height;
+  const FormatInfo info = format_info(pixel_format_, width_, height_);
+  row_bytes_ = info.row_bytes;
+  frame_bytes_ = info.frame_bytes;
   poll_period_ = std::chrono::nanoseconds{kNanosecondsPerSecond / fps_};
 }
 
 V4L2UserPtrSourceOp::~V4L2UserPtrSourceOp() { cleanup(); }
 
 void V4L2UserPtrSourceOp::setup(holoscan::OperatorSpec& spec) {
+  const FormatInfo info = format_info(pixel_format_, width_, height_);
   spec.output(frame, "frame")
       .max_emits_per_compute(1U)
       .produces_tensor(holoscan::TensorOutputSpec{
-          .representation = {
-              .memory_kind = holoscan::MemoryKind::kCudaDevice,
-              .dtype = kUInt16Dtype,
-              .rank = 3U,
-          },
+          .representation =
+              {
+                  .memory_kind = holoscan::MemoryKind::kCudaDevice,
+                  .dtype = info.dtype,
+                  .rank = pixel_format_ == V4L2PixelFormat::kNv12 ? 2U : 3U,
+              },
           .bounds = holoscan::tensor_bounds(frame_bytes_),
       });
 }
@@ -323,33 +389,6 @@ void V4L2UserPtrSourceOp::start() {
           "V4L2 device must support single-plane VIDEO_CAPTURE and STREAMING");
     }
 
-    v4l2_format format{};
-    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-    format.fmt.pix.width = static_cast<__u32>(width_);
-    format.fmt.pix.height = static_cast<__u32>(height_);
-    format.fmt.pix.pixelformat = V4L2_PIX_FMT_SRGGB10;
-    format.fmt.pix.field = V4L2_FIELD_NONE;
-    if (xioctl(VIDIOC_S_FMT, &format) < 0) {
-      const int error_number = errno;
-      throw holoscan::RuntimeError(holoscan::ErrorCode::kFailure,
-                                   errno_message("VIDIOC_S_FMT", error_number));
-    }
-    if (format.type != V4L2_BUF_TYPE_VIDEO_CAPTURE ||
-        format.fmt.pix.width != static_cast<__u32>(width_) ||
-        format.fmt.pix.height != static_cast<__u32>(height_) ||
-        format.fmt.pix.pixelformat != V4L2_PIX_FMT_SRGGB10 ||
-        format.fmt.pix.field != V4L2_FIELD_NONE) {
-      std::ostringstream message;
-      message << "requested exact " << width_ << 'x' << height_
-              << " progressive RG10, but the driver selected " << format.fmt.pix.width << 'x'
-              << format.fmt.pix.height << ' ' << fourcc_string(format.fmt.pix.pixelformat)
-              << " field=" << format.fmt.pix.field;
-      throw holoscan::RuntimeError(holoscan::ErrorCode::kIncompatible, message.str());
-    }
-
-    // Argus can leave Tegra VI bypass enabled. Direct V4L2 then accepts STREAMON but never
-    // completes a buffer. Apply the direct-capture state when these NVIDIA controls exist;
-    // ordinary V4L2 devices simply do not expose them.
     auto set_tegra_control = [this](std::uint32_t id, std::int64_t value, const char* name) {
       v4l2_query_ext_ctrl query{};
       query.id = id;
@@ -361,6 +400,13 @@ void V4L2UserPtrSourceOp::start() {
             errno_message(std::string{"VIDIOC_QUERY_EXT_CTRL("} + name + ")", error_number));
       }
       if ((query.flags & V4L2_CTRL_FLAG_DISABLED) != 0U) return;
+
+      if (value < query.minimum || value > query.maximum) {
+        std::ostringstream message;
+        message << name << " value " << value << " is outside the driver range [" << query.minimum
+                << ", " << query.maximum << ']';
+        throw holoscan::RuntimeError(holoscan::ErrorCode::kInvalidArgument, message.str());
+      }
 
       v4l2_ext_control control{};
       control.id = id;
@@ -380,13 +426,53 @@ void V4L2UserPtrSourceOp::start() {
             errno_message(std::string{"VIDIOC_S_EXT_CTRLS("} + name + ")", error_number));
       }
     };
-    set_tegra_control(kTegraBypassModeControl, 0, "bypass_mode");
-    set_tegra_control(kTegraOverrideEnableControl, 1, "override_enable");
-    set_tegra_control(kTegraFrameRateControl,
-                      static_cast<std::int64_t>(fps_) * 1'000'000LL,
-                      "frame_rate");
-    set_tegra_control(kTegraCameraControlBase + 9U, sensor_gain_, "gain");
-    set_tegra_control(kTegraCameraControlBase + 10U, exposure_us_, "exposure");
+
+    const FormatInfo info = format_info(pixel_format_, width_, height_);
+
+    // Select the sensor mode before S_FMT. On Tegra, the default mode may
+    // otherwise remain active even when a smaller format is requested. Mode 0
+    // is a valid mode; -1 is the explicit value that disables this control.
+    if (sensor_mode_ >= 0) {
+      set_tegra_control(kTegraSensorModeControl, sensor_mode_, "sensor_mode");
+    }
+
+    v4l2_format format{};
+    format.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    format.fmt.pix.width = static_cast<__u32>(width_);
+    format.fmt.pix.height = static_cast<__u32>(height_);
+    format.fmt.pix.pixelformat = info.fourcc;
+    format.fmt.pix.field = V4L2_FIELD_NONE;
+    if (xioctl(VIDIOC_S_FMT, &format) < 0) {
+      const int error_number = errno;
+      throw holoscan::RuntimeError(holoscan::ErrorCode::kFailure,
+                                   errno_message("VIDIOC_S_FMT", error_number));
+    }
+    if (format.type != V4L2_BUF_TYPE_VIDEO_CAPTURE ||
+        format.fmt.pix.width != static_cast<__u32>(width_) ||
+        format.fmt.pix.height != static_cast<__u32>(height_) ||
+        format.fmt.pix.pixelformat != info.fourcc ||
+        format.fmt.pix.field != V4L2_FIELD_NONE) {
+      std::ostringstream message;
+      message << "requested exact " << width_ << 'x' << height_
+              << " progressive " << info.name << ", but the driver selected "
+              << format.fmt.pix.width << 'x'
+              << format.fmt.pix.height << ' ' << fourcc_string(format.fmt.pix.pixelformat)
+              << " field=" << format.fmt.pix.field;
+      throw holoscan::RuntimeError(holoscan::ErrorCode::kIncompatible, message.str());
+    }
+
+    // Argus can leave Tegra VI bypass enabled. Direct V4L2 then accepts
+    // STREAMON but never completes a buffer. Apply NVIDIA controls only when
+    // the caller selected a Tegra sensor mode; generic V4L2 devices must not
+    // be required to expose these private controls.
+    if (sensor_mode_ >= 0) {
+      set_tegra_control(kTegraBypassModeControl, 0, "bypass_mode");
+      set_tegra_control(kTegraOverrideEnableControl, 1, "override_enable");
+      set_tegra_control(kTegraFrameRateControl, static_cast<std::int64_t>(fps_) * 1'000'000LL,
+                        "frame_rate");
+      set_tegra_control(kTegraCameraControlBase + 9U, sensor_gain_, "gain");
+      set_tegra_control(kTegraCameraControlBase + 10U, exposure_us_, "exposure");
+    }
 
     bytes_per_line_ = format.fmt.pix.bytesperline;
     if (bytes_per_line_ == 0U) {
@@ -397,7 +483,8 @@ void V4L2UserPtrSourceOp::start() {
             std::numeric_limits<std::size_t>::max() / bytes_per_line_) {
       throw holoscan::RuntimeError(
           holoscan::ErrorCode::kIncompatible,
-          "V4L2 USERPTR RG10 requires a contiguous width * 2 byte row stride");
+          std::string("V4L2 USERPTR ") + info.name +
+              " requires a contiguous negotiated row stride");
     }
     const std::size_t minimum_buffer_span =
         (static_cast<std::size_t>(height_) - 1U) * bytes_per_line_ + row_bytes_;
@@ -472,10 +559,10 @@ void V4L2UserPtrSourceOp::start() {
       if (xioctl(VIDIOC_QBUF, &buffer) < 0) {
         const int error_number = errno;
         const auto code = error_number == EINVAL ? holoscan::ErrorCode::kNotSupported
-                                               : holoscan::ErrorCode::kFailure;
-      throw holoscan::RuntimeError(
-          code, errno_message("VIDIOC_QBUF(USERPTR): driver rejected CUDA-mapped buffer",
-                              error_number));
+                                                 : holoscan::ErrorCode::kFailure;
+        throw holoscan::RuntimeError(
+            code, errno_message("VIDIOC_QBUF(USERPTR): driver rejected CUDA-mapped buffer",
+                                error_number));
       }
       slot->queued = true;
       buffers_.push_back(std::move(slot));
@@ -490,9 +577,9 @@ void V4L2UserPtrSourceOp::start() {
     capture_->streaming = true;
 
     std::fprintf(stdout,
-                 "[v4l2_userptr_source] streaming %dx%d RG10 at %d fps from %s "
+                 "[v4l2_userptr_source] streaming %dx%d %s at %d fps from %s "
                  "(stride=%zu, buffers=%zu, gain=%lld, exposure=%lld us, CUDA-mapped USERPTR)\n",
-                 width_, height_, fps_, device_.c_str(), bytes_per_line_, buffers_.size(),
+                 width_, height_, info.name, fps_, device_.c_str(), bytes_per_line_, buffers_.size(),
                  static_cast<long long>(sensor_gain_), static_cast<long long>(exposure_us_));
   } catch (const std::exception& error) {
     std::fprintf(stderr, "[v4l2_userptr_source] startup failed for %s: %s\n", device_.c_str(),
@@ -515,8 +602,7 @@ holoscan::expected<void, holoscan::Error> V4L2UserPtrSourceOp::compute(
     return {};
   }
   if (!compute_seen_) {
-    std::fprintf(stderr,
-                 "[v4l2_userptr_source] compute activated; waiting for first RG10 frame\n");
+    std::fprintf(stderr, "[v4l2_userptr_source] compute activated; waiting for first frame\n");
     compute_seen_ = true;
   }
   if (capture_ == nullptr || capture_->fd < 0 || !capture_->streaming) {
@@ -552,10 +638,8 @@ holoscan::expected<void, holoscan::Error> V4L2UserPtrSourceOp::compute(
   const auto& slot = *slot_iterator;
   slot->queued = false;
   if (!first_frame_seen_) {
-    std::fprintf(stdout,
-                 "[v4l2_userptr_source] first RG10 frame dequeued: index=%u bytesused=%u\n",
-                 buffer.index,
-                 buffer.bytesused);
+    std::fprintf(stdout, "[v4l2_userptr_source] first frame dequeued: index=%u bytesused=%u\n",
+                 buffer.index, buffer.bytesused);
     first_frame_seen_ = true;
   }
 
@@ -577,7 +661,9 @@ holoscan::expected<void, holoscan::Error> V4L2UserPtrSourceOp::compute(
   }
 
   const std::size_t required_source_span =
-      (static_cast<std::size_t>(height_) - 1U) * bytes_per_line_ + row_bytes_;
+      pixel_format_ == V4L2PixelFormat::kNv12
+          ? frame_bytes_
+          : (static_cast<std::size_t>(height_) - 1U) * bytes_per_line_ + row_bytes_;
   if (slot->host_address == nullptr || slot->device_address == nullptr ||
       slot->length < required_source_span || buffer.bytesused < required_source_span ||
       static_cast<std::size_t>(buffer.bytesused) > slot->length) {
@@ -587,17 +673,14 @@ holoscan::expected<void, holoscan::Error> V4L2UserPtrSourceOp::compute(
       return requeued;
     }
     return failure(holoscan::ErrorCode::kProtocolError,
-                   "V4L2 USERPTR frame payload does not cover the negotiated row-strided image");
+                   "V4L2 USERPTR frame payload does not cover the negotiated image");
   }
 
-  const std::array<std::int64_t, 3U> shape{
-      static_cast<std::int64_t>(height_),
-      static_cast<std::int64_t>(width_),
-      1,
-  };
+  const FormatInfo info = format_info(pixel_format_, width_, height_);
+  const holoscan::TensorShape shape = tensor_shape(pixel_format_, width_, height_);
   auto memory_reference = std::make_shared<UserPtrTensorMemoryReference>(slot);
   auto tensor =
-      holoscan::make_tensor(shape, kUInt16Dtype, std::nullopt, holoscan::MemoryStorageType::kDevice,
+      holoscan::make_tensor(shape, info.dtype, std::nullopt, holoscan::MemoryStorageType::kDevice,
                             slot->device_address, std::move(memory_reference), cuda_device_);
   if (!tensor) {
     // The reference's destructor returns the slot to V4L2.
@@ -606,17 +689,15 @@ holoscan::expected<void, holoscan::Error> V4L2UserPtrSourceOp::compute(
 
   const holoscan::TimePoint captured = capture_time(buffer, context.activation_time());
   const std::uint64_t current_frame_id = ++frame_id_;
-  auto emitted = frame.emit(
-      std::move(*tensor),
-      holoscan::EmitOptions{.capture_time = captured, .frame_id = current_frame_id});
+  auto emitted =
+      frame.emit(std::move(*tensor),
+                 holoscan::EmitOptions{.capture_time = captured, .frame_id = current_frame_id});
   if (!emitted) {
     return emitted;
   }
   frame_limit_.record_frame();
-  FlowTrace::instance().record(current_frame_id,
-                                    "camera",
-                                    trace_receive_us,
-                                    FlowTrace::now_microseconds());
+  FlowTrace::instance().record(current_frame_id, "camera", trace_receive_us,
+                               FlowTrace::now_microseconds());
   return {};
 }
 

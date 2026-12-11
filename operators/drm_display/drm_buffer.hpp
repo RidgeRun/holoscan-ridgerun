@@ -24,7 +24,7 @@ enum class DrmBufferAccess {
  */
 class DrmBuffer final {
  public:
-  DrmBuffer(int drm_fd, int width, int height);
+  DrmBuffer(int drm_fd, int width, int height, int cuda_device = 0);
   ~DrmBuffer();
 
   DrmBuffer(const DrmBuffer&) = delete;
