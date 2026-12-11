@@ -17,6 +17,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 
 namespace holoscan::ops {
 namespace {
@@ -38,24 +39,37 @@ namespace {
   return message.str();
 }
 
-void ensure_cuda_primary_context() noexcept {
-  static std::once_flag once;
-  static CUcontext primary_context = nullptr;
-  std::call_once(once, [] {
-    if (cuInit(0) != CUDA_SUCCESS) return;
-    CUdevice device{};
-    if (cuDeviceGet(&device, 0) != CUDA_SUCCESS) return;
-    static_cast<void>(cuDevicePrimaryCtxRetain(&primary_context, device));
-  });
-  if (primary_context != nullptr) {
-    static_cast<void>(cuCtxSetCurrent(primary_context));
+[[nodiscard]] bool ensure_cuda_primary_context(const int cuda_device) noexcept {
+  static std::mutex mutex;
+  static std::unordered_map<int, CUcontext> primary_contexts;
+  std::lock_guard lock(mutex);
+
+  if (cuInit(0) != CUDA_SUCCESS) {
+    return false;
   }
+
+  auto context = primary_contexts.find(cuda_device);
+  if (context == primary_contexts.end()) {
+    CUdevice device{};
+    if (cuDeviceGet(&device, cuda_device) != CUDA_SUCCESS) {
+      return false;
+    }
+    CUcontext primary_context = nullptr;
+    if (cuDevicePrimaryCtxRetain(&primary_context, device) != CUDA_SUCCESS) {
+      return false;
+    }
+    context = primary_contexts.emplace(cuda_device, primary_context).first;
+  }
+  return cuCtxSetCurrent(context->second) == CUDA_SUCCESS;
 }
 
 }  // namespace
 
-DrmBuffer::DrmBuffer(int drm_fd, int width, int height) : drm_fd_(drm_fd) {
+DrmBuffer::DrmBuffer(int drm_fd, int width, int height, const int cuda_device) : drm_fd_(drm_fd) {
   try {
+    if (cuda_device < 0) {
+      throw std::invalid_argument("DRM buffer CUDA device must be nonnegative");
+    }
     drm_mode_create_dumb request{};
     request.width = static_cast<std::uint32_t>(width);
     request.height = static_cast<std::uint32_t>(height);
@@ -86,7 +100,9 @@ DrmBuffer::DrmBuffer(int drm_fd, int width, int height) : drm_fd_(drm_fd) {
     }
     dmabuf_fd_ = prime.fd;
 
-    ensure_cuda_primary_context();
+    if (!ensure_cuda_primary_context(cuda_device)) {
+      throw std::runtime_error("could not initialize the selected CUDA primary context");
+    }
 
     CUDA_EXTERNAL_MEMORY_HANDLE_DESC memory_desc{};
     memory_desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_DMABUF_FD;

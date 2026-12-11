@@ -1,0 +1,21 @@
+{
+  "$schema": "urn:holohub:operator:v1",
+  "operator": {
+    "name": "video_convert",
+    "authors": [{"name": "RidgeRun", "affiliation": "RidgeRun, LLC"}],
+    "description": "Convert common CUDA video tensor formats without host staging",
+    "language": ["C++"],
+    "version": "0.1.0",
+    "changelog": {"0.1.0": "Add CUDA RGB, grayscale, packed YUV, and NV12 conversion"},
+    "holoscan_sdk": {
+      "minimum_required_version": "5.0.0",
+      "tested_versions": ["5.0.0"]
+    },
+    "platforms": ["x86_64", "aarch64"],
+    "tags": ["CUDA", "Format Conversion", "Tensor", "Video"],
+    "ranking": 2,
+    "requirements": {
+      "libraries": [{"name": "CUDA Toolkit", "required": true}]
+    }
+  }
+}

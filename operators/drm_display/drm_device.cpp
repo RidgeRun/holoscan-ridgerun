@@ -9,14 +9,21 @@
 #include <unistd.h>
 #include <xf86drm.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 namespace holoscan::ops {
 namespace {
@@ -53,6 +60,103 @@ namespace {
   }
 }
 
+[[nodiscard]] std::string read_first_line(const std::filesystem::path& path) {
+  std::ifstream stream{path};
+  std::string line;
+  std::getline(stream, line);
+  return line;
+}
+
+[[nodiscard]] bool connector_supports_mode(const std::filesystem::path& connector,
+                                           int width,
+                                           int height) {
+  std::ifstream modes{connector / "modes"};
+  const std::string expected = std::to_string(width) + 'x' + std::to_string(height);
+  std::string mode;
+  while (std::getline(modes, mode)) {
+    if (mode == expected) {
+      return true;
+    }
+  }
+  return false;
+}
+
+struct DrmSelection {
+  std::string device;
+  std::uint32_t connector_id;
+};
+
+[[nodiscard]] std::optional<std::uint32_t> read_connector_id(
+    const std::filesystem::path& connector) {
+  std::ifstream stream{connector / "connector_id"};
+  std::uint64_t value = 0U;
+  if (!(stream >> value) || value == 0U ||
+      value > std::numeric_limits<std::uint32_t>::max()) {
+    return std::nullopt;
+  }
+  return static_cast<std::uint32_t>(value);
+}
+
+[[nodiscard]] DrmSelection auto_select_device(
+    int width, int height, std::uint32_t requested_connector) {
+  const std::filesystem::path drm_class{"/sys/class/drm"};
+  std::error_code error;
+  std::vector<std::filesystem::path> connectors;
+  for (std::filesystem::directory_iterator iterator{drm_class, error}, end;
+       !error && iterator != end;
+       iterator.increment(error)) {
+    const std::string name = iterator->path().filename().string();
+    const std::size_t separator = name.find('-');
+    if (!name.starts_with("card") || separator == std::string::npos) {
+      continue;
+    }
+    connectors.push_back(iterator->path());
+  }
+  std::sort(connectors.begin(), connectors.end());
+
+  std::optional<DrmSelection> connected_fallback;
+  for (const auto& connector : connectors) {
+    if (read_first_line(connector / "status") != "connected") {
+      continue;
+    }
+
+    const auto connector_id = read_connector_id(connector);
+    if (!connector_id.has_value() ||
+        (requested_connector != 0U && *connector_id != requested_connector)) {
+      continue;
+    }
+
+    const std::string name = connector.filename().string();
+    const std::string card = name.substr(0U, name.find('-'));
+    const std::filesystem::path device = std::filesystem::path{"/dev/dri"} / card;
+    if (!std::filesystem::exists(device, error) || error) {
+      error.clear();
+      continue;
+    }
+
+    const DrmSelection selection{device.string(), *connector_id};
+    if (requested_connector != 0U) {
+      return selection;
+    }
+    if (!connected_fallback.has_value()) {
+      connected_fallback = selection;
+    }
+    if (connector_supports_mode(connector, width, height)) {
+      return selection;
+    }
+  }
+
+  if (connected_fallback.has_value()) {
+    return *connected_fallback;
+  }
+  std::ostringstream message;
+  message << "automatic DRM selection found no /dev/dri/card* device with a connected output";
+  if (requested_connector != 0U) {
+    message << " matching connector " << requested_connector;
+  }
+  throw std::runtime_error(message.str());
+}
+
 }  // namespace
 
 DrmDevice::DrmDevice(int width,
@@ -71,6 +175,12 @@ DrmDevice::~DrmDevice() { close(); }
 void DrmDevice::start() {
   close();
   try {
+    if (device_ == "auto") {
+      const DrmSelection selection =
+          auto_select_device(width_, height_, requested_connector_);
+      device_ = selection.device;
+      requested_connector_ = selection.connector_id;
+    }
     fd_ = ::open(device_.c_str(), O_RDWR | O_CLOEXEC);
     if (fd_ < 0) {
       throw std::runtime_error(errno_message("open(" + device_ + ")"));

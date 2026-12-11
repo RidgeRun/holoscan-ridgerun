@@ -22,4 +22,15 @@ cudaError_t launch_yuyv_to_bgra(const std::uint8_t* input,
                                 std::int32_t height,
                                 cudaStream_t stream) noexcept;
 
+/**
+ * Convert a contiguous CUDA NV12 tensor directly into a pitched DRM BGRA
+ * scanout buffer.
+ */
+cudaError_t launch_nv12_to_bgra(const std::uint8_t* input,
+                                std::uint8_t* output,
+                                std::size_t output_pitch,
+                                std::int32_t width,
+                                std::int32_t height,
+                                cudaStream_t stream) noexcept;
+
 }  // namespace holoscan::ops

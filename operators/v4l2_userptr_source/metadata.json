@@ -3,7 +3,7 @@
   "operator": {
     "name": "v4l2_userptr_source",
     "authors": [{"name": "RidgeRun", "affiliation": "RidgeRun, LLC"}],
-    "description": "Capture RG10 with V4L2 USERPTR into CUDA-mapped pinned buffers",
+    "description": "Capture supported V4L2 pixel formats with CUDA-mapped USERPTR buffers",
     "language": ["C++"],
     "version": "0.1.0",
     "changelog": {"0.1.0": "Initial USERPTR CUDA-mapped source variant for Holoscan SDK (HSDK) 5.x"},

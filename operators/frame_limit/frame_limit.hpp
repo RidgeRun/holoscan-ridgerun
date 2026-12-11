@@ -2,6 +2,11 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+/**
+ * @file frame_limit.hpp
+ * @brief Shared start-gate and frame-limit helpers for finite Holoscan graphs.
+ */
+
 #pragma once
 
 #include <atomic>
@@ -28,7 +33,7 @@ class FrameStartGate final {
 class FrameLimit final {
  public:
   explicit FrameLimit(std::uint64_t limit = 0U)
-      : limit_(limit), frames_(std::make_shared<std::atomic<std::uint64_t>>()) {}
+      : limit_(limit), frames_(std::make_shared<std::atomic<std::uint64_t>>(0U)) {}
 
   [[nodiscard]] bool reached() const noexcept {
     return limit_ != 0U && frames_->load(std::memory_order_acquire) >= limit_;
